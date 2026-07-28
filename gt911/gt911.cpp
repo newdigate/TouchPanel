@@ -9,8 +9,24 @@
 #if defined(__IMXRT1176__)
 
 // --- Register map ----------------------------------------------------------
-// Transcribed from mcuxsdk components/touch/gt911/fsl_gt911.c (BSD-3-Clause,
-// NXP).  Sub-addresses are 16-bit and BIG-endian on the wire.
+// Transcribed from mcuxsdk components/touch/gt911/fsl_gt911.{c,h} (BSD-3-Clause,
+// NXP).  On this machine that is:
+//
+//     ~/Development/mcuxsdk-ws/mcuxsdk/components/touch/gt911/fsl_gt911.c
+//     ~/Development/mcuxsdk-ws/mcuxsdk/components/touch/gt911/fsl_gt911.h
+//
+// The path is recorded because a review already burned time concluding the
+// source "is not present anywhere under /".  Sub-addresses are 16-bit and
+// BIG-endian on the wire.
+//
+// Facts re-verified against those files:
+//   GT911_CONFIG_ADDR 0x8047, GT911_CONFIG_SIZE 186;
+//   GT911_GetFirmwareCheckSum() = (~sum + 1) over the first CONFIG_SIZE-2 bytes;
+//   GT911_VerifyFirmware() = "config version byte != 0 AND that checksum equals
+//   byte CONFIG_SIZE-2";
+//   byte CONFIG_SIZE-1 is written 1 to "Mark the firmware as valid";
+//   the contact-count field is masked & 0x0F;
+//   GT911_MAX_TOUCHES (10U) -- see MAX_POINTS below.
 static constexpr uint8_t  ADDR_MODE0    = 0x5D;   // INT low  at reset release
 static constexpr uint16_t REG_CONFIG    = 0x8047; // config base = config version
 static constexpr uint16_t REG_ID        = 0x8140; // 4 bytes, "911\0"
@@ -19,6 +35,14 @@ static constexpr uint16_t REG_POINT0    = 0x814F;
 
 static constexpr uint16_t CONFIG_SIZE   = 186;    // 0x8047..0x8100 inclusive
 static constexpr uint8_t  POINT_STRIDE  = 8;      // id,xL,xH,yL,yH,szL,szH,rsvd
+
+// 10, NOT 5, and this has been queried once already: the GT911 is marketed as a
+// 5-point part, but NXP's own header defines GT911_MAX_TOUCHES (10U) and sizes
+// gt911_handle_t::pointReg[] by it, so ten point slots is what the register
+// file is specified to hold.  How many of them are LIVE is a separate question,
+// answered per part by the config blob's contact-count byte -- which is exactly
+// why configuredPoints() is validated against this constant below rather than
+// assumed equal to it.  Do not "fix" this to 5.
 static constexpr uint8_t  MAX_POINTS    = 10;
 static constexpr uint32_t DEVICE_ID     = 0x00313139u;   // '9','1','1',0
 
@@ -66,7 +90,10 @@ const char *GT911::errorName(Error e) {
     case Error::BusError:       return "BUSERR";
     case Error::BadId:          return "BADID";
     case Error::ConfigRead:     return "CFGREAD";
+    case Error::ConfigVersion:  return "CFGVER";
     case Error::ConfigChecksum: return "CFGSUM";
+    case Error::ConfigRes:      return "CFGRES";
+    case Error::ConfigPoints:   return "CFGPTS";
     case Error::StatusRead:     return "STATREAD";
     case Error::PointRead:      return "PTREAD";
     case Error::StatusClear:    return "STATCLR";
@@ -115,7 +142,12 @@ bool GT911::busOk() const {
   switch (_err) {
     case Error::None:            // the whole of begin() succeeded
     case Error::BadId:           // something ACKed and returned four bytes
-    case Error::ConfigChecksum:  // 186 bytes arrived; only the content is wrong
+    // All four config-content faults: 186 bytes arrived intact, so the bus did
+    // its job and the fault is in what the part had stored.
+    case Error::ConfigVersion:
+    case Error::ConfigChecksum:
+    case Error::ConfigRes:
+    case Error::ConfigPoints:
       return true;
     case Error::NoAck:
     case Error::BusError:
@@ -246,56 +278,97 @@ bool GT911::begin() {
   // while a bad write on a panel we cannot replace costs everything.
   //
   // This is also the first read in the driver longer than one chunk -- 186
-  // bytes is five full 32-byte chunks plus 26 -- and the checksum below is what
-  // proves the chunking landed every byte where it belongs.
+  // bytes is five full 32-byte chunks plus 26 -- and the checksum below is the
+  // only thing that can catch a chunk that was dropped or landed at the wrong
+  // offset.  How much it catches depends on the blob: zero bytes contribute
+  // nothing to a sum, so a dropped chunk of zeros is invisible.  The QEMU model
+  // fills its unspecified bytes with a position-dependent pattern precisely so
+  // that hole does not exist there; a real part's blob is whatever it is.
   uint8_t cfg[CONFIG_SIZE];
   if (!readRegs(REG_CONFIG, cfg, CONFIG_SIZE, Error::ConfigRead)) {
     _addr = 0;
     return false;
   }
 
-  // Checksum = two's complement of the sum of the first 184 bytes, stored at
-  // byte 184.  Byte 185 is the "fresh" flag, and byte 0 is the config version,
-  // which is zero on a blob that was never programmed.
+  // The four content checks below assign _err DIRECTLY, for the same reason
+  // BadId does: fail() is THE SINGLE PLACE A TRANSFER FAILURE IS RECORDED, and
+  // no transfer failed here -- the 186 bytes arrived intact and are simply not
+  // a usable configuration.  Note what this reason is NOT: fail(Error::X) with
+  // a named X would produce a bit-identical result, because fail() consults the
+  // transport only when onFail is Error::None.  The justification is the
+  // invariant, not a behavioural difference -- keeping fail() exclusively about
+  // transfers is what lets a reader trust lastI2cStatus() beside it.  See "THE
+  // IDIOM" in the header.
   //
-  // _err assigned DIRECTLY, and for the same reason BadId is: no transfer
-  // failed here.  The 186 bytes arrived intact as far as the bus is concerned,
-  // so there is nothing for fail() to name -- and routing this through fail()
-  // would additionally be wrong, because fail() falls back to the transport's
-  // verdict and lastI2cStatus() is 0 on this path.  See "THE IDIOM" in the
-  // header: fail() is for transfers, direct assignment is for answers that came
-  // back wrong.
+  // NXP checks the version byte and the checksum together in one
+  // GT911_VerifyFirmware(); they are split here so the transcript token names
+  // which of the two actually fired.
+
+  // Byte 0 is the config version.  NXP requires it non-zero
+  // (GT911_VerifyFirmware); a zero there is a part whose config was never
+  // programmed.  It is also the ONLY thing standing between an all-zero blob
+  // and a valid checksum -- 0 sums to 0, and (~0 + 1) is 0, so an all-zero
+  // read passes the checksum test perfectly.  Do not merge this back in.
+  if (cfg[0] == 0) {
+    _err = Error::ConfigVersion;
+    _addr = 0;
+    return false;
+  }
+
+  // Checksum = two's complement of the sum of the first 184 bytes, stored at
+  // byte 184.  Byte 185 is the "fresh" flag, which we read and ignore: it says
+  // the part considers the blob valid, and the checksum is the stronger claim.
   uint8_t sum = 0;
   for (uint16_t i = 0; i < CONFIG_SIZE - 2; i++) sum = (uint8_t)(sum + cfg[i]);
-  if (cfg[0] == 0 || (uint8_t)(~sum + 1u) != cfg[CONFIG_SIZE - 2]) {
+  if ((uint8_t)(~sum + 1u) != cfg[CONFIG_SIZE - 2]) {
     _err = Error::ConfigChecksum;
     _addr = 0;
     return false;
   }
 
-  // Into locals first, and only committed to the members once every one of them
-  // is known good.  A begin() that fails here must leave resolutionX()/
-  // resolutionY()/configuredPoints() at the zero the top of this function set
-  // them to -- assigning as we go would leave a half-adopted resolution behind
-  // a false return, which is the exact "previous part's numbers survive a
-  // failed re-begin()" bug the clearing block above exists to prevent.
+  // Into locals, and committed to the members only once EVERY one of them is
+  // known good -- the contact count included, which is the one that used to go
+  // straight into its member.  A begin() that fails here must leave
+  // resolutionX()/resolutionY()/configuredPoints() at the zero the top of this
+  // function set them to; assigning as we go would leave a half-adopted
+  // configuration behind a false return, which is the exact "previous part's
+  // numbers survive a failed re-begin()" bug the clearing block exists to
+  // prevent.
   const uint16_t resX = (uint16_t)cfg[CFG_OFF_XL] | ((uint16_t)cfg[CFG_OFF_XH] << 8);
   const uint16_t resY = (uint16_t)cfg[CFG_OFF_YL] | ((uint16_t)cfg[CFG_OFF_YH] << 8);
+  const uint8_t  npts = (uint8_t)(cfg[CFG_OFF_NPTS] & 0x0F);
 
   // A zero resolution would make every scaled coordinate a divide-by-zero.
   // Treat it as a corrupt blob rather than defending against it at every call
-  // site.  ConfigChecksum rather than a new enumerator: the claim being made is
-  // "these 186 bytes are not a usable configuration", which is what that error
-  // already means, and busOk() already classifies it correctly.
+  // site.
   if (resX == 0 || resY == 0) {
-    _err = Error::ConfigChecksum;
+    _err = Error::ConfigRes;
+    _addr = 0;
+    return false;
+  }
+
+  // The contact count gets the same treatment as the resolution, and for two
+  // concrete reasons rather than symmetry:
+  //
+  //   0 -- a part configured to report no contacts is a touchscreen that will
+  //        never report a touch.  Returning true there is precisely the
+  //        silently-failing code path this driver's header forbids: the caller
+  //        polls for ever and nothing is wrong anywhere.
+  //   >MAX_POINTS -- the field is 4 bits, so the blob can say up to 15, while
+  //        the register file holds MAX_POINTS (10) slots of POINT_STRIDE.  A
+  //        caller sizing a buffer by MAX_POINTS and reading configuredPoints()
+  //        contacts would overrun it by up to 40 bytes.  Rejecting here means
+  //        read() can size by the constant and trust the count, instead of
+  //        every call site re-deriving the clamp.
+  if (npts == 0 || npts > MAX_POINTS) {
+    _err = Error::ConfigPoints;
     _addr = 0;
     return false;
   }
 
   _resX = resX;
   _resY = resY;
-  _cfgPoints = (uint8_t)(cfg[CFG_OFF_NPTS] & 0x0F);
+  _cfgPoints = npts;
 
   return true;
 }

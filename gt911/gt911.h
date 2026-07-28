@@ -21,8 +21,9 @@
  * everything begin() needs to establish that a GT911 is on the bus and to learn
  * the resolution and contact count it was programmed with.  After a begin()
  * that returned true, resolutionX(), resolutionY() and configuredPoints() are
- * the part's own numbers and both resolutions are guaranteed non-zero, so they
- * are safe to divide by.  After a begin() that returned false they are 0.
+ * the part's own numbers, validated: both resolutions are non-zero, so they are
+ * safe to divide by, and the contact count is in 1..10.  After a begin() that
+ * returned false they are 0.
  *
  * NOT YET IMPLEMENTED.  read() is a stub returning 0.  The Error enumerators
  * for that path (StatusRead, PointRead, StatusClear) are declared so the
@@ -81,10 +82,18 @@
  *     reliably in QEMU than it ever would on silicon.
  *   - THE PART'S IDENTITY.  The model returns a constant at 0x8140.
  *   - THE CONFIGURATION'S CONTENT.  The model synthesises a blob with a valid
- *     checksum, 720x1280 and five contacts.  A green gate therefore proves the
- *     chunked 186-byte read and the checksum rule -- a mis-chunked read fails
- *     the sum -- but the RESOLUTION AND CONTACT COUNT IT PRINTS ARE THE MODEL'S
- *     OWN INVENTION.  Only silicon says what this panel was programmed with.
+ *     checksum, 720x1280 and five contacts.  A green gate proves the chunked
+ *     186-byte read and the checksum rule, but the RESOLUTION AND CONTACT COUNT
+ *     IT PRINTS ARE THE MODEL'S OWN INVENTION.  Only silicon says what this
+ *     panel was programmed with.
+ *
+ *     How much the checksum proves depends on the BLOB, not on the code: a
+ *     dropped chunk is invisible to a sum if the bytes it should have carried
+ *     were zeros.  The model deliberately fills its unspecified bytes with a
+ *     position-dependent pattern so every chunk moves the sum (qemu2
+ *     hw/i2c/imxrt_gt911.c, imxrt_gt911_build_config()) -- that is what makes
+ *     the QEMU gate a real chunking test.  A real part's blob carries whatever
+ *     it carries, so on silicon the same check is strong but not guaranteed.
  *
  * HW-TO-CONFIRM, ranked:
  *   1. the address latch on real glass -- that CTP_INT is genuinely low at the
@@ -125,9 +134,16 @@ public:
     BusError,        // the transfer failed some other way (Wire status 3/4/5)
     // --- protocol failures.  The bus worked; the answer was wrong.
     BadId,           // it ACKed, but 0x8140 did not read "911\0"
+    // --- the config blob arrived, but is not a usable configuration.  FOUR
+    // enumerators, not one, because the token in a transcript is what survives
+    // a lost session: "CFGSUM" sent a reader hunting a corrupt read when the
+    // actual finding was a part that reports zero contacts.  BadId is the
+    // precedent -- a separate protocol enumerator costs one switch line.
     ConfigRead,      // the 186-byte config read did not complete
-    ConfigChecksum,  // it completed, but the blob is not a usable config:
-                     // bad version byte, bad checksum, or a zero resolution
+    ConfigVersion,   // byte 0 is 0: a blob that was never programmed
+    ConfigChecksum,  // byte 184 does not match (~sum + 1) over bytes 0..183
+    ConfigRes,       // the blob verified, but a resolution axis is 0
+    ConfigPoints,    // the blob verified, but the contact count is 0 or > 10
     StatusRead,      // a poll of 0x814E failed                      (Task 5)
     PointRead,       // the contact array read failed                (Task 5)
     StatusClear,     // the MANDATORY write of 0 to 0x814E failed    (Task 5)
@@ -161,9 +177,13 @@ public:
   uint8_t read(TouchPoint *points, uint8_t maxPoints);
 
   // The part's own numbers, from the configuration blob, after a begin() that
-  // returned true; 0 after one that did not.  The resolutions are guaranteed
-  // non-zero on the success path -- a zero there is rejected as a corrupt blob
-  // -- so a caller that checked begin() may divide by them without a guard.
+  // returned true; 0 after one that did not.  On the success path all three are
+  // VALIDATED, not merely copied: the resolutions are non-zero, so a caller may
+  // divide by them without a guard, and configuredPoints() is in 1..10 -- never
+  // 0 (a part that reports nothing for ever) and never above the ten slots the
+  // register file holds, so a caller may size a buffer by ten and read
+  // configuredPoints() contacts into it safely.  Each rejection has its own
+  // Error, so the transcript names which one fired.
   uint16_t resolutionX() const { return _resX; }
   uint16_t resolutionY() const { return _resY; }
   uint8_t  configuredPoints() const { return _cfgPoints; }
@@ -220,11 +240,18 @@ private:
   // code, so the transport detail is never lost.
   //
   // Assigning _err directly is correct only for a NON-transfer failure, where
-  // there is no transfer to name: begin()'s BadId check and its ConfigChecksum
-  // check are the two examples.  Both are answers that arrived intact and were
-  // wrong, and on both paths lastI2cStatus() is 0 -- routing them through
-  // fail() would make it fall back to the transport's verdict and print a
-  // transport error beside a healthy bus.
+  // there is no transfer to name: begin()'s BadId check and its four
+  // config-content checks (ConfigVersion, ConfigChecksum, ConfigRes,
+  // ConfigPoints) are the examples.  All five are answers that arrived intact
+  // and were wrong.
+  //
+  // BE PRECISE ABOUT WHY, because the tempting reason is false: fail() consults
+  // the transport ONLY when onFail is Error::None, so fail(Error::ConfigRes)
+  // would set exactly what the direct assignment sets.  The rule is not about
+  // behaviour, it is about keeping ONE invariant true -- fail() is the single
+  // place a TRANSFER failure is recorded.  A reader who finds _err set by
+  // fail() knows a transfer failed and lastI2cStatus() is worth reading; blur
+  // that and the status code beside the error stops meaning anything.
   // -------------------------------------------------------------------------
 
   // Chunks to Wire's buffer: the config blob is 186 bytes and five contacts are

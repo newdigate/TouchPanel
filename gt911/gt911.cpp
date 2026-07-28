@@ -279,11 +279,17 @@ bool GT911::begin() {
   //
   // This is also the first read in the driver longer than one chunk -- 186
   // bytes is five full 32-byte chunks plus 26 -- and the checksum below is the
-  // only thing that can catch a chunk that was dropped or landed at the wrong
-  // offset.  How much it catches depends on the blob: zero bytes contribute
-  // nothing to a sum, so a dropped chunk of zeros is invisible.  The QEMU model
-  // fills its unspecified bytes with a position-dependent pattern precisely so
-  // that hole does not exist there; a real part's blob is whatever it is.
+  // only thing that can catch a chunk that was dropped, short-read, or fetched
+  // from the wrong sub-address.  Two limits, both real:
+  //
+  //   - It cannot catch two chunks TRANSPOSED, and nothing built on this
+  //     checksum can: a sum is order-independent, so exchanging two
+  //     equal-length blocks within bytes 0..183 leaves it identical.
+  //   - How much of the rest it catches depends on the BLOB.  Zero bytes
+  //     contribute nothing to a sum, so a dropped chunk of zeros is invisible.
+  //     The QEMU model fills its unspecified bytes with a position-dependent
+  //     pattern precisely so that hole does not exist there; a real part's blob
+  //     is whatever it is.
   uint8_t cfg[CONFIG_SIZE];
   if (!readRegs(REG_CONFIG, cfg, CONFIG_SIZE, Error::ConfigRead)) {
     _addr = 0;

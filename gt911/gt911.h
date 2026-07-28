@@ -95,6 +95,11 @@
  *     the QEMU gate a real chunking test.  A real part's blob carries whatever
  *     it carries, so on silicon the same check is strong but not guaranteed.
  *
+ *     And one fault class is beyond it everywhere, QEMU and silicon alike: two
+ *     whole chunks TRANSPOSED.  The checksum is a sum, addition commutes, so
+ *     swapping two equal-length blocks inside the summed range cannot change
+ *     it.  Do not add a "verified" comment that claims otherwise.
+ *
  * HW-TO-CONFIRM, ranked:
  *   1. the address latch on real glass -- that CTP_INT is genuinely low at the
  *      RSTB rising edge.  J25 pin 15 and the SIM circuit both load GPIO_AD_00,

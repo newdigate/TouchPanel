@@ -65,6 +65,14 @@ static constexpr uint16_t CFG_OFF_XH    = 0x8049 - REG_CONFIG;
 static constexpr uint16_t CFG_OFF_YL    = 0x804A - REG_CONFIG;
 static constexpr uint16_t CFG_OFF_YH    = 0x804B - REG_CONFIG;
 static constexpr uint16_t CFG_OFF_NPTS  = 0x804C - REG_CONFIG;
+// "Module switch 1" -- bits 1:0 select the INT trigger mode (0 rising edge,
+// 1 falling edge, 2 low level, 3 high level).  READ AND REPORTED, never acted
+// on and never written: this driver's read path is polled, and bite 2 in the
+// header forbids writing the configuration space at all.  It is exposed
+// because a caller that DOES attach an interrupt to the INT pin needs to know
+// what the part was programmed to do with that pin, and a wrong assumption
+// there is silent -- the line simply never behaves as expected.
+static constexpr uint16_t CFG_OFF_SW1   = 0x804D - REG_CONFIG;
 
 // The largest read we are willing to ask Wire for in one go.
 static constexpr uint8_t  I2C_CHUNK     = 32;
@@ -270,6 +278,7 @@ bool GT911::begin() {
   _resX = 0;
   _resY = 0;
   _cfgPoints = 0;
+  _cfgSwitch1 = 0;
 
   // --- The reset sequence, and the address latch ---------------------------
   // The part samples INT when reset is RELEASED and takes 0x5D if it is low.
@@ -411,6 +420,10 @@ bool GT911::begin() {
   _resX = resX;
   _resY = resY;
   _cfgPoints = npts;
+  // Committed with the rest, and deliberately NOT validated: every value this
+  // byte can hold is a legal trigger mode, so there is nothing to reject.  It
+  // is reported, not judged.
+  _cfgSwitch1 = cfg[CFG_OFF_SW1];
 
   return true;
 }

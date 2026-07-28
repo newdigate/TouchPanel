@@ -318,6 +318,19 @@ public:
   uint16_t resolutionY() const { return _resY; }
   uint8_t  configuredPoints() const { return _cfgPoints; }
 
+  // Config byte 0x804D, "module switch 1", whose bits 1:0 are the INT TRIGGER
+  // MODE: 0 rising edge, 1 falling edge, 2 low level, 3 high level.  0 after a
+  // begin() that failed.
+  //
+  // REPORTED, NOT ACTED ON.  This driver's read path is polled and never
+  // attaches an interrupt, and per bite 2 above it never writes the config
+  // space, so it cannot change this either.  It is exposed for the caller that
+  // DOES attach one -- a mismatch between the mode the part was programmed with
+  // and the edge the caller asked attachInterrupt() for is silent, and shows up
+  // only as a line that never seems to move.  That makes it the first thing
+  // worth having in a transcript when an edge count disagrees with reality.
+  uint8_t  configSwitch1() const { return _cfgSwitch1; }
+
   // The address the part answered at, or 0 if begin() has not SUCCEEDED --
   // including after a begin() that failed partway through.  This never reports
   // an address the driver merely intended to use.
@@ -429,6 +442,7 @@ private:
   bool     _begun = false;   // begin() has been ATTEMPTED (not necessarily won)
   uint8_t  _addr = 0;
   uint8_t  _cfgPoints = 0;
+  uint8_t  _cfgSwitch1 = 0;
   uint8_t  _i2cStatus = 0;
   uint16_t _resX = 0;
   uint16_t _resY = 0;

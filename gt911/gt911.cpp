@@ -50,6 +50,15 @@ static_assert(I2C_CHUNK <= BUFFER_LENGTH,
 // readRegs() for a short read -- see the comment there.
 static constexpr uint8_t  I2C_NACK      = 2;
 
+// -Wswitch is only a WARNING in this tree: the build runs -Os -g -Wall with no
+// -Werror anywhere, so an unhandled enumerator would give a green build and a
+// green gate.  These pragmas -- not a build flag -- are what make "adding an
+// enumerator without classifying it is a BUILD failure" a true statement, and
+// they travel with the library instead of depending on each consumer's flags.
+// Verified: with the pragma the compiler exits 1; without it, exit 0.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+
 const char *GT911::errorName(Error e) {
   switch (e) {
     case Error::None:           return "NONE";
@@ -72,20 +81,37 @@ const char *GT911::errorName(Error e) {
 // 5 = timeout.  Only the first means "nothing is at that address"; collapsing
 // the other three into NOACK sends a bring-up hunting for a missing part when
 // the real fault is a wedged bus.
+//
+// A ZERO status means the transfer completed and there is no transport fault to
+// name.  No call site can reach that today -- fail() runs only after a non-zero
+// status or a synthesised NACK -- but this is a general-purpose helper now, and
+// answering BusError there would print a fault code beside "I2C=0", which is
+// the very contradiction the synthesised-NACK fix removed.
 GT911::Error GT911::statusError() const {
+  if (_i2cStatus == 0) return Error::None;
   return (_i2cStatus == I2C_NACK) ? Error::NoAck : Error::BusError;
 }
 
-// Did the transport demonstrably carry a transaction?  An ALLOWLIST: a case
-// returns true only where reaching that error PROVES bytes moved on the bus.
-// A newly added enumerator therefore defaults to "the bus is not known to be
-// good", which is the safe direction -- the opposite of a denylist, which
-// silently absolves every error added after it was written.
+// Is the transport in the clear?  An ALLOWLIST, and the rule is narrower than
+// "did bytes move": reaching ConfigRead also proves bytes moved -- the ID read
+// succeeded moments earlier in the same begin() -- yet it must answer false.
 //
-// There is deliberately no `default:` label, so -Wswitch turns adding an
-// enumerator without classifying it into a BUILD failure rather than a wrong
-// answer at runtime.
+// THE RULE, and the one to apply when classifying a new enumerator: true when
+// the failure being reported is NOT ITSELF a transfer that failed to complete,
+// so the bus did its job and the fault lies in what came back.  False for every
+// error whose immediate cause is a transfer that did not complete.
+//
+// Defaulting to false is the safe direction -- the opposite of a denylist,
+// which silently absolves every error added after it was written.
+//
+// There is deliberately no `default:` label, so the -Wswitch pragma above turns
+// adding an enumerator without classifying it into a build failure rather than
+// a wrong answer at runtime.
 bool GT911::busOk() const {
+  // Nothing has been attempted, so nothing about the bus is known -- which is
+  // not the same as "fine".  Without this, a caller that forgot begin() would
+  // be told the bus was healthy on the strength of _err's initial None.
+  if (!_begun) return false;
   switch (_err) {
     case Error::None:            // the whole of begin() succeeded
     case Error::BadId:           // something ACKed and returned four bytes
@@ -102,11 +128,27 @@ bool GT911::busOk() const {
   return false;
 }
 
+#pragma GCC diagnostic pop
+
+// The single place a transfer failure is recorded.  Both helpers funnel through
+// it, so "the helper records the reason" holds without exception and a caller
+// cannot invent a failure path that leaves lastError() stale.
+bool GT911::fail(Error onFail) {
+  Error e = (onFail == Error::None) ? statusError() : onFail;
+  // statusError() answers None only when the status says the transfer
+  // completed, which is not a state fail() is reachable from.  Belt and braces:
+  // returning false with lastError() == None would be precisely the silent
+  // failure this contract exists to prevent, so never leave it there.
+  if (e == Error::None) e = Error::BusError;
+  _err = e;
+  return false;
+}
+
 // A 16-bit-subaddress read, chunked to I2C_CHUNK.  Each chunk restates the
 // sub-address rather than relying on the part's auto-increment across
 // transactions -- the part does auto-increment, but restating costs two bytes
 // and removes a way for a dropped chunk to corrupt everything after it.
-bool GT911::readRegs(uint16_t reg, uint8_t *buf, uint16_t len) {
+bool GT911::readRegs(uint16_t reg, uint8_t *buf, uint16_t len, Error onFail) {
   while (len) {
     const uint8_t chunk = (len > I2C_CHUNK) ? I2C_CHUNK : (uint8_t)len;
 
@@ -116,7 +158,7 @@ bool GT911::readRegs(uint16_t reg, uint8_t *buf, uint16_t len) {
     // sendStop = 0: a repeated START, so no other master can take the bus
     // between the sub-address and the data.
     _i2cStatus = _wire.endTransmission((uint8_t)0);
-    if (_i2cStatus != 0) return false;
+    if (_i2cStatus != 0) return fail(onFail);
 
     // A short read is how an address NACK actually reaches us with this idiom.
     // lpi2c1176_master_write() judges ACK/NACK only inside its STOP/completion
@@ -127,7 +169,7 @@ bool GT911::readRegs(uint16_t reg, uint8_t *buf, uint16_t len) {
     // "I2C=0" beside TOUCH_ERR=NOACK is worse than no diagnostic at all.
     if (_wire.requestFrom(_addr, chunk) != chunk) {
       _i2cStatus = I2C_NACK;
-      return false;
+      return fail(onFail);
     }
     for (uint8_t i = 0; i < chunk; i++) buf[i] = (uint8_t)_wire.read();
 
@@ -144,16 +186,12 @@ bool GT911::writeReg(uint16_t reg, uint8_t value, Error onFail) {
   _wire.write((uint8_t)(reg & 0xFF));
   _wire.write(value);
   _i2cStatus = _wire.endTransmission();
-  if (_i2cStatus != 0) {
-    // Recorded HERE rather than left to the caller: read() reports a count and
-    // has no other channel, so a caller that forgot would fail silently.
-    _err = onFail;
-    return false;
-  }
+  if (_i2cStatus != 0) return fail(onFail);
   return true;
 }
 
 bool GT911::begin() {
+  _begun = true;
   // Everything derived from a previous part goes, not just the error: a
   // successful begin() followed by a failing one must not leave the old part's
   // resolution and contact count standing beside an error saying it is gone.
@@ -186,10 +224,18 @@ bool GT911::begin() {
   // the address the part ANSWERED at, never one the driver merely intended to
   // use -- a live-looking address after a failed bring-up sends the reader
   // looking in exactly the wrong place.
+  //
+  // Error::None because this probe has no operation-level reason of its own:
+  // its entire question is whether anything answered, so the transport's
+  // verdict IS the answer.  Every other caller passes a real reason -- see
+  // "THE IDIOM FOR TASKS 4 AND 5" in the header.
   uint8_t id[4];
-  if (!readRegs(REG_ID, id, 4)) { _err = statusError(); _addr = 0; return false; }
+  if (!readRegs(REG_ID, id, 4, Error::None)) { _addr = 0; return false; }
   _devId = (uint32_t)id[0] | ((uint32_t)id[1] << 8) |
            ((uint32_t)id[2] << 16) | ((uint32_t)id[3] << 24);
+  // A direct _err assignment, and the only correct kind: no transfer failed
+  // here, so there is nothing for fail() to name -- the bytes arrived and were
+  // simply wrong.  See "THE IDIOM" in the header before copying this.
   if (_devId != DEVICE_ID) { _err = Error::BadId; _addr = 0; return false; }
 
   return true;

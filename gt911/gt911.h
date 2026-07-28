@@ -157,9 +157,13 @@ public:
   // an address the driver merely intended to use.
   uint8_t  address() const { return _addr; }
 
-  // Did the I2C transport demonstrably carry a transaction?  A strictly
+  // Is the I2C transport in the clear -- i.e. is the reported failure
+  // something OTHER than a transfer that did not complete?  A strictly
   // different question from begin()'s bool: a part that ACKs and returns the
   // wrong ID gives busOk() == true with begin() == false.
+  //
+  // FALSE until begin() has been attempted: before that nothing has been tried
+  // and nothing about the bus is known, which is not the same as "fine".
   //
   // Callers must NOT re-derive this by testing lastError() themselves -- that
   // spreads the library's private taxonomy across every example and rots the
@@ -177,22 +181,49 @@ public:
   static const char *errorName(Error e);
 
 private:
+  // -------------------------------------------------------------------------
+  // THE IDIOM FOR TASKS 4 AND 5 -- COPY THIS, NOT SOMETHING ELSE
+  // -------------------------------------------------------------------------
+  // Both transfer helpers take `onFail` and BOTH record it themselves, through
+  // fail().  A caller therefore never assigns _err for a transfer, and cannot
+  // produce a false return with a stale reason behind it:
+  //
+  //     if (!readRegs(REG_CONFIG, cfg, CONFIG_SIZE, Error::ConfigRead)) return false;
+  //     if (!writeReg(REG_STATUS, 0, Error::StatusClear)) return 0;
+  //
+  // `onFail` is the OPERATION-level reason -- what the caller was trying to do,
+  // which is the useful thing to read in a transcript.  This is how
+  // Error::ConfigRead, StatusRead and PointRead get emitted at all; passing a
+  // transport-flavoured error here instead would leave those enumerators
+  // documented but dead.
+  //
+  // Pass Error::None ONLY where the transfer IS the entire operation and has no
+  // reason of its own -- begin()'s ID probe, whose only question is whether
+  // anything answered.  fail() then records the transport's own verdict
+  // (NoAck vs BusError).  Either way lastI2cStatus() still holds the raw Wire
+  // code, so the transport detail is never lost.
+  //
+  // Assigning _err directly is correct only for a NON-transfer failure, where
+  // there is no transfer to name: begin()'s BadId check is the one example.
+  // -------------------------------------------------------------------------
+
   // Chunks to Wire's buffer: the config blob is 186 bytes and five contacts are
   // 40, so a single requestFrom() would silently truncate.
-  bool readRegs(uint16_t reg, uint8_t *buf, uint16_t len);
-
-  // `onFail` is the error recorded if the write does not complete.  It is a
-  // REQUIRED argument precisely so a caller cannot write a failure path that
-  // leaves lastError() stale: read() returns a count and reports through
-  // nothing else.
+  bool readRegs(uint16_t reg, uint8_t *buf, uint16_t len, Error onFail);
   bool writeReg(uint16_t reg, uint8_t value, Error onFail);
 
-  // The transport error matching whatever _i2cStatus currently holds.
+  // The single place a transfer failure is recorded.  Always returns false, so
+  // a caller reads `return fail(...)`.
+  bool fail(Error onFail);
+
+  // The transport error matching whatever _i2cStatus currently holds, or
+  // Error::None if it holds a success code.
   Error statusError() const;
 
   TwoWire &_wire;
   uint8_t  _rst;
   uint8_t  _int;
+  bool     _begun = false;   // begin() has been ATTEMPTED (not necessarily won)
   uint8_t  _addr = 0;
   uint8_t  _cfgPoints = 0;
   uint8_t  _i2cStatus = 0;

@@ -32,12 +32,21 @@ static constexpr uint16_t CFG_OFF_YL    = 0x804A - REG_CONFIG;
 static constexpr uint16_t CFG_OFF_YH    = 0x804B - REG_CONFIG;
 static constexpr uint16_t CFG_OFF_NPTS  = 0x804C - REG_CONFIG;
 
-// Wire's BUFFER_LENGTH.  Not #included from Wire.h on purpose: this is the
-// chunk size we are willing to ask for, and it must stay <= whatever Wire can
-// actually buffer.
+// The largest read we are willing to ask Wire for in one go.
 static constexpr uint8_t  I2C_CHUNK     = 32;
 
-// Wire's own endTransmission() code for "address NACKed".  Synthesised in
+// BUFFER_LENGTH is 32 on this part (WireIMXRT1176.h) -- NOT the 136 in
+// WireIMXRT.h, which is guarded to __IMXRT1052__/__IMXRT1062__ and is never
+// compiled here.  I2C_CHUNK therefore sits exactly AT the limit with no
+// headroom, which is why this is a static_assert and not a comment:
+// requestFrom() silently CLAMPS a longer request and returns short, and
+// readRegs() would then report that as a synthesised NACK -- a buffer-size bug
+// wearing the costume of a dead part.
+static_assert(I2C_CHUNK <= BUFFER_LENGTH,
+              "I2C_CHUNK exceeds Wire's buffer; requestFrom() would clamp and "
+              "the short read would be misreported as a NACK");
+
+// Wire's endTransmission() code for "address NACKed".  Synthesised in
 // readRegs() for a short read -- see the comment there.
 static constexpr uint8_t  I2C_NACK      = 2;
 
@@ -45,6 +54,7 @@ const char *GT911::errorName(Error e) {
   switch (e) {
     case Error::None:           return "NONE";
     case Error::NoAck:          return "NOACK";
+    case Error::BusError:       return "BUSERR";
     case Error::BadId:          return "BADID";
     case Error::ConfigRead:     return "CFGREAD";
     case Error::ConfigChecksum: return "CFGSUM";
@@ -53,6 +63,43 @@ const char *GT911::errorName(Error e) {
     case Error::StatusClear:    return "STATCLR";
   }
   return "?";
+}
+
+// Which transport error matches the status Wire reported?
+//
+// lpi2c1176_wait_flag() (Wire/lpi2c1176.c) produces exactly four non-zero
+// codes: 2 = address NACK, 3 = data NACK, 4 = arbitration loss / FIFO error,
+// 5 = timeout.  Only the first means "nothing is at that address"; collapsing
+// the other three into NOACK sends a bring-up hunting for a missing part when
+// the real fault is a wedged bus.
+GT911::Error GT911::statusError() const {
+  return (_i2cStatus == I2C_NACK) ? Error::NoAck : Error::BusError;
+}
+
+// Did the transport demonstrably carry a transaction?  An ALLOWLIST: a case
+// returns true only where reaching that error PROVES bytes moved on the bus.
+// A newly added enumerator therefore defaults to "the bus is not known to be
+// good", which is the safe direction -- the opposite of a denylist, which
+// silently absolves every error added after it was written.
+//
+// There is deliberately no `default:` label, so -Wswitch turns adding an
+// enumerator without classifying it into a BUILD failure rather than a wrong
+// answer at runtime.
+bool GT911::busOk() const {
+  switch (_err) {
+    case Error::None:            // the whole of begin() succeeded
+    case Error::BadId:           // something ACKed and returned four bytes
+    case Error::ConfigChecksum:  // 186 bytes arrived; only the content is wrong
+      return true;
+    case Error::NoAck:
+    case Error::BusError:
+    case Error::ConfigRead:
+    case Error::StatusRead:
+    case Error::PointRead:
+    case Error::StatusClear:
+      return false;
+  }
+  return false;
 }
 
 // A 16-bit-subaddress read, chunked to I2C_CHUNK.  Each chunk restates the
@@ -72,12 +119,12 @@ bool GT911::readRegs(uint16_t reg, uint8_t *buf, uint16_t len) {
     if (_i2cStatus != 0) return false;
 
     // A short read is how an address NACK actually reaches us with this idiom.
-    // endTransmission(sendStop = 0) returns as soon as its transmit FIFO
-    // drains -- WireIMXRT.cpp's "are we done yet?" test short-circuits on
-    // !sendStop -- so it can, and here does, return 0 before the part has had
-    // the chance to NACK.  Record the NACK rather than leaving lastI2cStatus()
-    // reporting the previous success: a diagnostic reading "I2C=0" next to
-    // TOUCH_ERR=NOACK is worse than no diagnostic at all.
+    // lpi2c1176_master_write() judges ACK/NACK only inside its STOP/completion
+    // block, and skips that block entirely when send_stop == 0 -- so the
+    // endTransmission() above returns 0 without ever sampling NDF and CANNOT
+    // report a NACK, whatever the part did.  Record it here rather than leaving
+    // lastI2cStatus() reporting the previous success: a diagnostic reading
+    // "I2C=0" beside TOUCH_ERR=NOACK is worse than no diagnostic at all.
     if (_wire.requestFrom(_addr, chunk) != chunk) {
       _i2cStatus = I2C_NACK;
       return false;
@@ -91,19 +138,32 @@ bool GT911::readRegs(uint16_t reg, uint8_t *buf, uint16_t len) {
   return true;
 }
 
-bool GT911::writeReg(uint16_t reg, uint8_t value) {
+bool GT911::writeReg(uint16_t reg, uint8_t value, Error onFail) {
   _wire.beginTransmission(_addr);
   _wire.write((uint8_t)(reg >> 8));
   _wire.write((uint8_t)(reg & 0xFF));
   _wire.write(value);
   _i2cStatus = _wire.endTransmission();
-  return _i2cStatus == 0;
+  if (_i2cStatus != 0) {
+    // Recorded HERE rather than left to the caller: read() reports a count and
+    // has no other channel, so a caller that forgot would fail silently.
+    _err = onFail;
+    return false;
+  }
+  return true;
 }
 
 bool GT911::begin() {
+  // Everything derived from a previous part goes, not just the error: a
+  // successful begin() followed by a failing one must not leave the old part's
+  // resolution and contact count standing beside an error saying it is gone.
   _err = Error::None;
   _addr = 0;
   _devId = 0;
+  _i2cStatus = 0;
+  _resX = 0;
+  _resY = 0;
+  _cfgPoints = 0;
 
   // --- The reset sequence, and the address latch ---------------------------
   // The part samples INT when reset is RELEASED and takes 0x5D if it is low.
@@ -122,11 +182,15 @@ bool GT911::begin() {
 
   _addr = ADDR_MODE0;
 
+  // _addr is cleared again on both failure paths below.  address() promises
+  // the address the part ANSWERED at, never one the driver merely intended to
+  // use -- a live-looking address after a failed bring-up sends the reader
+  // looking in exactly the wrong place.
   uint8_t id[4];
-  if (!readRegs(REG_ID, id, 4)) { _err = Error::NoAck; return false; }
+  if (!readRegs(REG_ID, id, 4)) { _err = statusError(); _addr = 0; return false; }
   _devId = (uint32_t)id[0] | ((uint32_t)id[1] << 8) |
            ((uint32_t)id[2] << 16) | ((uint32_t)id[3] << 24);
-  if (_devId != DEVICE_ID) { _err = Error::BadId; return false; }
+  if (_devId != DEVICE_ID) { _err = Error::BadId; _addr = 0; return false; }
 
   return true;
 }

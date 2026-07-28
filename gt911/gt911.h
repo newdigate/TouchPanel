@@ -13,6 +13,20 @@
  * rule are transcribed as facts with attribution; the code is ours.
  *
  * ---------------------------------------------------------------------------
+ * WHAT IS IMPLEMENTED HERE, AND WHAT IS NOT YET
+ * ---------------------------------------------------------------------------
+ *
+ * Implemented: the reset pulse, the INT-level address latch, and the product-ID
+ * check -- everything begin() needs to establish that a GT911 is on the bus.
+ *
+ * NOT YET IMPLEMENTED.  The configuration blob is not read, so resolutionX(),
+ * resolutionY() and configuredPoints() ALL RETURN 0 -- do not scale by them and
+ * do not divide by them at this commit.  read() is a stub returning 0.  The
+ * Error enumerators for those paths (ConfigRead, ConfigChecksum, StatusRead,
+ * PointRead, StatusClear) are declared so the taxonomy is stable, but nothing
+ * produces them yet.
+ *
+ * ---------------------------------------------------------------------------
  * THREE THINGS THAT WILL BITE A CALLER WHO SKIMS THIS
  * ---------------------------------------------------------------------------
  *
@@ -25,14 +39,58 @@
  * 2. THE CONFIGURATION SPACE IS NEVER WRITTEN.  NXP's driver rewrites all 186
  *    bytes whenever the stored contact count or interrupt trigger mode differ
  *    from what the caller asked for, and its own comment warns that a wrong
- *    write breaks the part.  This driver reads, verifies the checksum, and
- *    adapts: configuredPoints() reports what the part actually supports, and a
- *    caller that needs more than that gets a clear answer instead of a
- *    rewritten controller.
+ *    write breaks the part.  This driver will read and verify that blob and
+ *    adapt to what it finds, rather than rewriting the controller -- and it
+ *    never writes it, today or later.
  *
  * 3. THE RESOLUTION IS WHATEVER THE PART SAYS IT IS.  It is not guaranteed to
- *    equal the panel's 720x1280.  Scale by resolutionX()/resolutionY(); never
- *    assert them.
+ *    equal the panel's 720x1280.  Once the config read lands, scale by
+ *    resolutionX()/resolutionY(); never assert them.  Until then they are 0,
+ *    per "NOT YET IMPLEMENTED" above.
+ *
+ * ---------------------------------------------------------------------------
+ * QEMU vs HW -- what a green touch gate does and does NOT prove
+ * ---------------------------------------------------------------------------
+ *
+ * The QEMU model (qemu2/hw/i2c/imxrt_gt911.c) has no I2C address at all until
+ * it sees a genuine reset pulse, requires RSTB low for >= 10 ms, NACKs
+ * everything until ~50 ms after release, and latches 0x5D only if INT was
+ * actively driven low.  A green gate therefore proves the reset sequence is
+ * well-formed and correctly timed, that the address latch went the way we
+ * intended, and that the 16-bit big-endian sub-address encoding is right.
+ *
+ * It proves NOTHING about:
+ *
+ *   - ORIENTATION.  The model's scripted touch path is expressed in PERCENTAGES
+ *     of the model's own resolution, and firmware placing on-screen targets uses
+ *     the same percentages of the display.  Model and firmware therefore SHARE
+ *     an assumption about which corner is (0,0) and which way each axis runs.
+ *     No QEMU run can falsify that shared assumption -- a coordinate test built
+ *     on it is self-consistent and still wrong on glass.  Only a finger on real
+ *     hardware settles the coordinate-to-display mapping.
+ *   - THE INT LINE AS AN INPUT.  imxrt_gpio only forwards pins the guest drives,
+ *     so once begin() hands INT back as an input the model stops hearing it and
+ *     re-arms its own idea of the level to HIGH.  Edge-interrupt behaviour on
+ *     that pin is therefore untested here.
+ *   - THE INT PULSE WIDTH.  The real part pulses for microseconds; the model
+ *     holds the line for a whole millisecond because its script timer counts in
+ *     milliseconds.  Firmware that POLLS the pin will catch it far more
+ *     reliably in QEMU than it ever would on silicon.
+ *   - THE PART'S IDENTITY.  The model returns a constant at 0x8140.
+ *
+ * HW-TO-CONFIRM, ranked:
+ *   1. the address latch on real glass -- that CTP_INT is genuinely low at the
+ *      RSTB rising edge.  J25 pin 15 and the SIM circuit both load GPIO_AD_00,
+ *      and either could win the level.  Everything below depends on this.
+ *   2. THE INT PIN'S IDLE LEVEL.  begin() finishes with pinMode(_int, INPUT) --
+ *      a plain input, no pull.  The QEMU model assumes a board pull-up holds the
+ *      line high between pulses, and nobody has confirmed one exists on the
+ *      RevC3 CTP_INT net.  If it floats, an edge interrupt on this pin will
+ *      chatter.  Scope it before attaching an interrupt; INPUT_PULLUP is the
+ *      fix if there is no external pull-up.
+ *   3. the coordinate-to-display mapping (orientation), per the QEMU caveat.
+ *   4. the 21 ms / 55 ms reset timings, which are the vendor's and are only
+ *      lower bounds here.
  *
  * DIAGNOSTICS ARE NOT OPTIONAL.  begin() returning false always sets
  * lastError(), and lastDeviceId()/lastI2cStatus() say what was actually seen.
@@ -50,13 +108,20 @@ class GT911 {
 public:
   enum class Error : uint8_t {
     None = 0,
-    NoAck,           // the part never ACKed at the latched address
+    // --- transport failures.  These two are decided by the status Wire
+    // actually reported, not guessed: an address NACK is "nothing is there",
+    // while a data NACK / arbitration loss / FIFO error / timeout is "the bus
+    // itself misbehaved".  Reporting NOACK for a timeout is a lie that costs a
+    // bring-up session.
+    NoAck,           // nothing ACKed at the latched address (Wire status 2)
+    BusError,        // the transfer failed some other way (Wire status 3/4/5)
+    // --- protocol failures.  The bus worked; the answer was wrong.
     BadId,           // it ACKed, but 0x8140 did not read "911\0"
-    ConfigRead,      // the 186-byte config read did not complete
-    ConfigChecksum,  // it completed, but the blob's checksum is wrong
-    StatusRead,      // a poll of 0x814E failed
-    PointRead,       // the contact array read failed
-    StatusClear,     // the MANDATORY write of 0 to 0x814E failed
+    ConfigRead,      // the 186-byte config read did not complete    (Task 4)
+    ConfigChecksum,  // it completed, but the blob's checksum is wrong (Task 4)
+    StatusRead,      // a poll of 0x814E failed                      (Task 5)
+    PointRead,       // the contact array read failed                (Task 5)
+    StatusClear,     // the MANDATORY write of 0 to 0x814E failed    (Task 5)
   };
 
   // `rstPin` and `intPin` are core digital pin numbers (D9 and D6 on this
@@ -65,9 +130,10 @@ public:
   GT911(TwoWire &wire, uint8_t rstPin, uint8_t intPin)
       : _wire(wire), _rst(rstPin), _int(intPin) {}
 
-  // Reset the part, latch address mode 0 (0x5D), verify the product ID, and
-  // read + verify the configuration blob.  False on any failure, with
-  // lastError() set.  Takes ~80 ms: the reset timings are the part's, not ours.
+  // Reset the part, latch address mode 0 (0x5D), and verify the product ID.
+  // False on any failure, with lastError() set.  Takes ~80 ms: the reset
+  // timings are the part's, not ours.  Reading and verifying the configuration
+  // blob is NOT part of begin() yet -- see "NOT YET IMPLEMENTED".
   bool begin();
 
   // Poll for contacts.  Returns how many were written into `points` (0 if
@@ -77,27 +143,52 @@ public:
   //
   // ALWAYS clears the status register afterwards -- that write is mandatory on
   // this part, and skipping it makes the same contact appear for ever.
+  //
+  // STUB at this commit: always returns 0.  See "NOT YET IMPLEMENTED".
   uint8_t read(TouchPoint *points, uint8_t maxPoints);
 
+  // All three are 0 until the config read lands -- see "NOT YET IMPLEMENTED".
   uint16_t resolutionX() const { return _resX; }
   uint16_t resolutionY() const { return _resY; }
   uint8_t  configuredPoints() const { return _cfgPoints; }
-  uint8_t  address() const { return _addr; }        // 0 until begin() succeeds
+
+  // The address the part answered at, or 0 if begin() has not SUCCEEDED --
+  // including after a begin() that failed partway through.  This never reports
+  // an address the driver merely intended to use.
+  uint8_t  address() const { return _addr; }
+
+  // Did the I2C transport demonstrably carry a transaction?  A strictly
+  // different question from begin()'s bool: a part that ACKs and returns the
+  // wrong ID gives busOk() == true with begin() == false.
+  //
+  // Callers must NOT re-derive this by testing lastError() themselves -- that
+  // spreads the library's private taxonomy across every example and rots the
+  // moment an enumerator is added.  See the allowlist in the .cpp.
+  bool busOk() const;
 
   Error    lastError() const { return _err; }
   uint32_t lastDeviceId() const { return _devId; }  // the raw 4 bytes at 0x8140
-  // The last Wire status: an endTransmission() code, or a synthesised 2
-  // (NACK) when a chunked read came up short -- with a repeated START,
-  // endTransmission() can return 0 before the part has had the chance to NACK,
-  // so the short read is the only place the NACK is visible.  See readRegs().
+
+  // The last Wire status: an endTransmission() code, or a synthesised 2 (NACK)
+  // when a chunked read came up short -- with a repeated START,
+  // endTransmission() cannot judge the ACK at all, so a short read is the only
+  // place the NACK becomes visible.  See readRegs().
   uint8_t  lastI2cStatus() const { return _i2cStatus; }
   static const char *errorName(Error e);
 
 private:
-  // Both chunk to Wire's 32-byte buffer: the config blob is 186 bytes and five
-  // contacts are 40, so a single requestFrom() would silently truncate.
+  // Chunks to Wire's buffer: the config blob is 186 bytes and five contacts are
+  // 40, so a single requestFrom() would silently truncate.
   bool readRegs(uint16_t reg, uint8_t *buf, uint16_t len);
-  bool writeReg(uint16_t reg, uint8_t value);
+
+  // `onFail` is the error recorded if the write does not complete.  It is a
+  // REQUIRED argument precisely so a caller cannot write a failure path that
+  // leaves lastError() stale: read() returns a count and reports through
+  // nothing else.
+  bool writeReg(uint16_t reg, uint8_t value, Error onFail);
+
+  // The transport error matching whatever _i2cStatus currently holds.
+  Error statusError() const;
 
   TwoWire &_wire;
   uint8_t  _rst;

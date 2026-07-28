@@ -193,7 +193,11 @@ public:
   // exposed freshness through a separate accessor, and every one of the three
   // bugs that shipped in it was a caller -- including this library's own gate --
   // reconstructing "was this a release" out of the ingredients and getting it
-  // wrong.  With the states named, the wrong answers are not expressible.
+  // wrong.  Naming the states removes the ingredients a caller could get wrong.
+  //
+  // Removes them FOR CALLERS.  It does not make every one of those bugs
+  // unwritable from inside this class -- see "WHICH GUARANTEES ARE ENFORCED"
+  // below, which is exact about the difference.
   enum class Poll : uint8_t {
     Idle,      // nothing published since we last acknowledged the part
     Contacts,  // a fresh buffer, at least one contact on it
@@ -208,8 +212,13 @@ public:
   //   Contacts  a fresh buffer with at least one contact.  *count is how many
   //             were written into `points` -- which is 0 if you passed no
   //             capacity, so this means "a finger is down", NOT "you got data".
-  //   Released  a fresh buffer carrying zero contacts.  This is touch-up, and
-  //             it is a genuine event the part published, not an absence.
+  //   Released  a fresh buffer carrying zero contacts.  This is touch-up: an
+  //             event the part published, not an absence.  TRUST BOUNDARY, in
+  //             the same spirit as the transposed-chunk note above: that claim
+  //             rests entirely on one unverified byte.  A one-byte register has
+  //             no checksum, so a corrupted-but-ACKed status read of exactly
+  //             0x80 is a false release indistinguishable from a real one, and
+  //             nothing at this layer can tell them apart.
   //   Failed    lastError() names what broke.  Also what you get when begin()
   //             never succeeded -- see below.
   //
@@ -238,8 +247,55 @@ public:
   // general call -- broadcast traffic on a bus this driver shares with the
   // WM8962 codec.  That path returns Failed and leaves lastError() exactly as
   // begin() left it, because "the bring-up failed with CFGSUM" is far more
-  // useful than anything read() could say about having declined to run.  So
-  // Failed with lastError() == None means begin() was never called at all.
+  // useful than anything read() could say about having declined to run.
+  //
+  // In a TRANSCRIPT, Failed beside lastError() == None is the signature of
+  // begin() never having been called: every path in begin() that clears _addr
+  // sets a non-None error, so the combination is unambiguous.  That is a
+  // DEBUGGING AID FOR A HUMAN READING A LOG, NOT A CONTROL-FLOW GATE -- do not
+  // branch on it.  The guard callers are meant to use is begin()'s own return
+  // value, checked once at bring-up.  Branching on lastError() here would be
+  // the very thing busOk() below forbids: spreading this library's private
+  // taxonomy into every example, where it rots the moment an enumerator moves.
+  //
+  // -------------------------------------------------------------------------
+  // WHICH GUARANTEES ARE ENFORCED, AND WHICH ARE ONLY CONVENTION
+  // -------------------------------------------------------------------------
+  // Be exact about this, because it decides how much a green build and a green
+  // gate are actually worth to someone editing read().
+  //
+  // ENFORCED BY CONSTRUCTION -- one guarantee, and it is the one that was a
+  // Critical bug:
+  //   A FAULT CAN NEVER BE REPORTED AS A RELEASE.  There is no freshness flag
+  //   for a fault path to inherit, and Released is produced at exactly one
+  //   place, reached only after every transfer has already succeeded.  The
+  //   accessor that used to expose freshness separately is gone, so no caller
+  //   can rebuild the wrong answer either.  Restoring that bug would take a
+  //   deliberate redesign, not an edit.
+  //
+  // CONVENTION ONLY -- these two rest on the step order in the .cpp being left
+  // alone, and NOTHING WILL TELL YOU IF YOU BREAK THEM:
+  //   - "points is written only on Contacts" holds because the decode sits
+  //     BELOW the acknowledgement.  Hoist it above, guarded by the point-read
+  //     result, and the caller's array is written again while Failed is
+  //     returned.
+  //   - "a caller that passed no capacity cannot see a release" holds because
+  //     the final classification tests the count THE PART REPORTED.  Change it
+  //     to the delivered count and read(nullptr, 0) reports a release on every
+  //     poll with a finger down.
+  //
+  // BOTH REGRESSIONS COMPILE WITH ZERO WARNINGS AND PASS THE QEMU GATE GREEN.
+  // That was measured, not assumed.  No gate in this tree can catch either:
+  // the first needs a FAULTING I2C transfer and the QEMU model cannot fault
+  // I2C at all, and the second needs a caller that polls with no capacity,
+  // which nothing in the gate does.  So if you are editing read(), the step
+  // order IS the design --
+  //
+  //     read status -> read contacts -> ACKNOWLEDGE -> decode -> classify
+  //
+  // -- and the .cpp restates why at each step.  Do not rearrange it for
+  // tidiness, and do not trust a green run to have checked you.
+  // -------------------------------------------------------------------------
   //
   // NOT REENTRANT, and this is about to matter: it is a multi-step I2C
   // transaction over shared Wire state, so calling it from an ISR while a

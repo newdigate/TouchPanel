@@ -74,14 +74,29 @@ static_assert(I2C_CHUNK <= BUFFER_LENGTH,
 // readRegs() for a short read -- see the comment there.
 static constexpr uint8_t  I2C_NACK      = 2;
 
-// -Wswitch is only a WARNING in this tree: the build runs -Os -g -Wall with no
-// -Werror anywhere, so an unhandled enumerator would give a green build and a
-// green gate.  These pragmas -- not a build flag -- are what make "adding an
-// enumerator without classifying it is a BUILD failure" a true statement, and
-// they travel with the library instead of depending on each consumer's flags.
-// Verified: with the pragma the compiler exits 1; without it, exit 0.
+// This tree builds -Os -g -Wall with no -Werror ANYWHERE, so both of the
+// diagnostics below would otherwise be warnings scrolling past a green build
+// and a green gate.  These pragmas -- not a build flag -- are what make the two
+// rules real, and they travel with the library instead of depending on each
+// consumer's flags.  Verified for both: with the pragma the compiler exits 1;
+// without it, exit 0.
+//
+//   -Wswitch          adding an Error enumerator without classifying it in
+//                     errorName() and busOk() is a BUILD failure.
+//   -Wunused-result   calling readRegs()/writeReg() -- both [[nodiscard]] --
+//                     as a bare statement is a BUILD failure.  They report
+//                     failure only through the return value, so a dropped
+//                     result is a fault recorded and then ignored.  See the
+//                     header for why read()'s status clear is where that slip
+//                     would actually have happened.
+//
+// THE REGION RUNS TO THE END OF THE FILE, and that placement is load-bearing
+// rather than tidy: it used to be popped just below busOk(), which left every
+// switch and every transfer call in begin() and read() -- i.e. all of them --
+// outside the region and back to mere warnings.  Do not move the pop up.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic error "-Wswitch"
+#pragma GCC diagnostic error "-Wunused-result"
 
 const char *GT911::errorName(Error e) {
   switch (e) {
@@ -159,8 +174,6 @@ bool GT911::busOk() const {
   }
   return false;
 }
-
-#pragma GCC diagnostic pop
 
 // The single place a transfer failure is recorded.  Both helpers funnel through
 // it, so "the helper records the reason" holds without exception and a caller
@@ -379,9 +392,137 @@ bool GT911::begin() {
   return true;
 }
 
+// Poll for contacts.
+//
+// Unlike begin(), this runs thousands of times, and that changes what
+// lastError() has to mean: it reports THIS poll, not the worst thing that ever
+// happened.  A poll that completes therefore clears _err back to None, so a
+// single glitch does not leave busOk() reporting a dead bus for the rest of the
+// program.  A caller that wants "did a fault EVER occur" latches it itself --
+// see bite 4 in the header.  _err is the ONLY latched state cleared here; the
+// configuration members belong to begin() and are none of this function's
+// business.
 uint8_t GT911::read(TouchPoint *points, uint8_t maxPoints) {
-  (void)points; (void)maxPoints;
-  return 0;   // Task 5
+  // Cleared FIRST, so every early return below leaves it false.  "Not fresh"
+  // is the right answer for a poll that learned nothing, and it is a different
+  // claim from "fresh, and nobody is touching" -- which is what a release looks
+  // like.  See lastPollFresh().
+  _fresh = false;
+
+  // _addr is non-zero only after a begin() that SUCCEEDED -- every failure path
+  // in begin() sets it back to 0, and it starts there.  So this single test
+  // covers read() called before begin(), and read() called after a begin() that
+  // failed at any layer.
+  //
+  // Without it, this function would emit the whole sequence below at address 0,
+  // which on I2C is the GENERAL CALL address: a broadcast every device on the
+  // bus is required to consider, on a bus shared with the WM8962 audio codec.
+  // Silently returning 0 is not a silent failure -- lastError() still names why
+  // begin() failed, address() is still 0, and busOk() is still false, which is
+  // strictly more diagnostic than anything this path could add by overwriting
+  // them.  That is also why _err is NOT touched here.
+  if (_addr == 0) return 0;
+
+  uint8_t stat;
+  if (!readRegs(REG_STATUS, &stat, 1, Error::StatusRead)) return 0;
+
+  // Bit 7 clear: the part has not published a new coordinate buffer since we
+  // last acknowledged one.  Nothing to read -- and NOTHING TO CLEAR EITHER.
+  // The clear is an acknowledgement of a specific buffer; writing 0 over a
+  // register that already reads 0 acknowledges nothing, and doing it every idle
+  // poll would put a pointless write on a shared bus thousands of times a
+  // second.  _fresh stays false, which is precisely how a caller tells this
+  // apart from the zero-contact buffer below.
+  if (!(stat & STATUS_READY)) {
+    _err = Error::None;
+    return 0;
+  }
+  _fresh = true;
+
+  uint8_t n = (uint8_t)(stat & STATUS_COUNT);
+  // The field is 4 bits, so the PART can say up to 15 while the register file
+  // holds MAX_POINTS (10) slots.  begin() already rejects a config claiming
+  // more than MAX_POINTS, but that is a different register: this clamp is
+  // against the live status byte, which no earlier validation has seen.
+  if (n > MAX_POINTS) n = MAX_POINTS;
+
+  // How many we will actually deliver.  A null `points` is treated as a zero
+  // capacity rather than trusted, so a caller polling purely to keep the part
+  // advancing can pass (nullptr, 0) and still get the mandatory clear below.
+  uint8_t out = (points == nullptr) ? 0 : ((n < maxPoints) ? n : maxPoints);
+
+  bool pointsOk = true;
+  if (out > 0) {
+    // Sized by the COMPILE-TIME constant, never by _cfgPoints.  _cfgPoints is
+    // validated into 1..MAX_POINTS so either would be safe today, but that
+    // safety is a property of a check somewhere else, and this array's length
+    // must be a property of the code: a byte the PART reported must never be
+    // able to decide how much stack we occupy.  80 bytes, once, is a cheap
+    // price for that being unarguable.  `out <= n <= MAX_POINTS` bounds the
+    // request.
+    uint8_t raw[MAX_POINTS * POINT_STRIDE];
+
+    // Only `out` contacts are fetched, not `n`: the registers are contiguous
+    // from REG_POINT0, so a caller with a smaller buffer simply reads less of
+    // the bus.  The consequence -- honest rather than hidden -- is that
+    // truncation keeps the part's FIRST maxPoints contacts and then sorts
+    // those, so it is not the maxPoints lowest track ids.  Size the buffer by
+    // ten (see configuredPoints()) and truncation never happens.
+    if (!readRegs(REG_POINT0, raw, (uint16_t)out * POINT_STRIDE,
+                  Error::PointRead)) {
+      pointsOk = false;
+      out = 0;   // nothing was written into `points`; do not claim otherwise
+      // Deliberately NOT an early return.  Falling through to the status clear
+      // is the whole point: leaving the ready bit set wedges the part on this
+      // one buffer for ever, which is a worse and much more confusing failure
+      // than the transfer error we already have in hand.
+    } else {
+      for (uint8_t i = 0; i < out; i++) {
+        const uint8_t *p = &raw[i * POINT_STRIDE];
+        points[i].id = p[0];
+        points[i].x  = (uint16_t)p[1] | ((uint16_t)p[2] << 8);
+        points[i].y  = (uint16_t)p[3] | ((uint16_t)p[4] << 8);
+        // p[5..6] are the contact size and p[7] is reserved; TouchPoint does
+        // not carry them, so they are read and dropped.
+      }
+      // Sort by track id.  The part does not promise a stable slot order
+      // between polls -- a track may migrate between slots as contacts come and
+      // go -- and a caller comparing successive reads (a drag, a two-finger
+      // gesture) would otherwise see its fingers swap places for no reason.
+      // Insertion sort because `out` is at most 10 and in practice 1 or 2, so
+      // anything cleverer costs more code than it saves cycles.
+      for (uint8_t i = 1; i < out; i++) {
+        const TouchPoint key = points[i];
+        int8_t j = (int8_t)(i - 1);
+        while (j >= 0 && points[j].id > key.id) {
+          points[j + 1] = points[j];
+          j--;
+        }
+        points[j + 1] = key;
+      }
+    }
+  }
+
+  // MANDATORY, and on EVERY path that saw the ready bit -- including the one
+  // where the contact read just failed.  The part republishes only after the
+  // host acknowledges the buffer by writing 0 here; skip it and every later
+  // poll returns this same contact for ever.  The QEMU model refuses to advance
+  // its scripted path while the ready bit is set, precisely so that a driver
+  // which drops this goes red instead of looking plausible.
+  if (!writeReg(REG_STATUS, 0, Error::StatusClear)) return 0;
+
+  // Ordering, not an oversight: writeReg() has already overwritten a PointRead
+  // with StatusClear if it failed, and that is the right precedence -- a failed
+  // contact read costs one buffer, while a failed acknowledgement wedges the
+  // part and every poll after it.  Here the clear SUCCEEDED, so if the contact
+  // read failed, PointRead is still the standing reason and must not be erased
+  // by the success clear below.
+  if (!pointsOk) return 0;
+
+  _err = Error::None;
+  return out;
 }
+
+#pragma GCC diagnostic pop
 
 #endif

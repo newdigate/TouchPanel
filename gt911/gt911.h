@@ -25,12 +25,13 @@
  * safe to divide by, and the contact count is in 1..10.  After a begin() that
  * returned false they are 0.
  *
- * NOT YET IMPLEMENTED.  read() is a stub returning 0.  The Error enumerators
- * for that path (StatusRead, PointRead, StatusClear) are declared so the
- * taxonomy is stable, but nothing produces them yet.
+ * Also implemented: read(), polled multi-touch with the mandatory status clear.
+ *
+ * NOT IMPLEMENTED, and not planned: interrupt-driven acquisition.  read() is a
+ * poll.  See HW-TO-CONFIRM item 2 before attaching an interrupt to the INT pin.
  *
  * ---------------------------------------------------------------------------
- * THREE THINGS THAT WILL BITE A CALLER WHO SKIMS THIS
+ * FOUR THINGS THAT WILL BITE A CALLER WHO SKIMS THIS
  * ---------------------------------------------------------------------------
  *
  * 1. THE I2C ADDRESS IS LATCHED FROM THE INT PIN when reset is released: low
@@ -51,6 +52,15 @@
  *    assert them.  Likewise configuredPoints() CAPS how many contacts the part
  *    will ever report -- adapt to it, do not demand a particular value, and do
  *    not rewrite the blob to change it (see 2).
+ *
+ * 4. lastError() AND busOk() DESCRIBE THE MOST RECENT OPERATION, NOT A LATCHED
+ *    HISTORY.  read() is called in a loop for the life of the program, so a
+ *    sticky error would be useless: one failed poll during a bus glitch would
+ *    leave busOk() reporting a dead bus for ever afterwards.  A read() that
+ *    completes therefore clears lastError() back to None.  If you need to know
+ *    that a fault EVER happened, latch it yourself at the call site -- the
+ *    driver deliberately does not, because it cannot know which faults you
+ *    consider fatal.  begin() is the same: it clears everything up front.
  *
  * ---------------------------------------------------------------------------
  * QEMU vs HW -- what a green touch gate does and does NOT prove
@@ -170,16 +180,57 @@ public:
   // a failed begin() never leaves the last part's resolution standing.
   bool begin();
 
-  // Poll for contacts.  Returns how many were written into `points` (0 if
-  // there is no new data or none are touching), never more than `maxPoints`.
-  // Points come back sorted by track id, so a caller comparing successive
-  // polls sees a stable order.
+  // Poll for contacts.  Returns how many were written into `points`, never
+  // more than `maxPoints`.  Points come back sorted by track id, so a caller
+  // comparing successive polls sees a stable order -- the part does not promise
+  // one, and unsorted contacts make a two-finger gesture look like the fingers
+  // swapped places between polls.
   //
-  // ALWAYS clears the status register afterwards -- that write is mandatory on
-  // this part, and skipping it makes the same contact appear for ever.
+  // ALWAYS clears the status register when it saw a fresh buffer -- that write
+  // is mandatory on this part, and skipping it makes the same contact appear
+  // for ever.  It happens even when the contact read that preceded it FAILED:
+  // leaving the part wedged on one buffer is worse than the fault already in
+  // hand.
   //
-  // STUB at this commit: always returns 0.  See "NOT YET IMPLEMENTED".
+  // DOES NOTHING, and touches no bus at all, unless begin() SUCCEEDED.  See
+  // address(): before a successful begin() the driver has no address, and a
+  // transfer to address 0 is an I2C general call -- broadcast traffic on a bus
+  // this driver shares with the WM8962 codec.  That path returns 0 and leaves
+  // lastError() exactly as begin() left it, because "the bring-up failed with
+  // CFGSUM" is a far more useful thing to read than anything read() could say
+  // about having declined to run.
+  //
+  // Returns 0 for TWO different situations, which lastPollFresh() tells apart.
+  // Do not treat a 0 return alone as a release.
   uint8_t read(TouchPoint *points, uint8_t maxPoints);
+
+  // Did the poll that read() last performed find a published coordinate buffer
+  // waiting?
+  //
+  // This is the difference between "the part has published nothing since we
+  // last acknowledged it" (false) and "it published, and nobody is touching"
+  // (true, with read() returning 0) -- which is to say, between silence and a
+  // RELEASE.  A caller detecting touch-up must test this, not the count: the
+  // instant after a tap is a genuine buffer carrying zero contacts, and a
+  // caller watching only the count cannot see it arrive.
+  //
+  // False after a read() that did no bus traffic at all (no successful
+  // begin()), and after one whose status read failed -- in both cases nothing
+  // was learned, which is not the same as "nothing new".
+  //
+  // READ THE PRECISE WORDING: "a buffer waiting", not "a buffer that is NEW".
+  // The two coincide only because read() acknowledges every buffer it sees, so
+  // in normal operation a waiting buffer is necessarily one published since the
+  // last poll.  They come apart exactly when the acknowledgement did not happen
+  // -- if the status clear FAILED (lastError() == StatusClear), the next poll
+  // finds the same buffer still waiting and reports fresh again.
+  //
+  // The practical consequence, learned from a gate assertion that was vacuous
+  // until a negative test caught it: OBSERVING THIS TRUE TWICE PROVES NOTHING
+  // ABOUT PROGRESS.  A part nobody is acknowledging reports it true on every
+  // poll for ever.  To show the part actually moved on, compare the CONTENT of
+  // successive fresh polls -- a differing contact count or coordinate.
+  bool lastPollFresh() const { return _fresh; }
 
   // The part's own numbers, from the configuration blob, after a begin() that
   // returned true; 0 after one that did not.  On the success path all three are
@@ -205,6 +256,11 @@ public:
   //
   // FALSE until begin() has been attempted: before that nothing has been tried
   // and nothing about the bus is known, which is not the same as "fine".
+  //
+  // AS CURRENT AS lastError() IS, and no more -- see bite 4.  A poll that fails
+  // makes this false; the next poll that succeeds makes it true again.  That is
+  // the intended behaviour for a method called in a loop, and it means this is
+  // a live reading of the bus, not a verdict on the session.
   //
   // Callers must NOT re-derive this by testing lastError() themselves -- that
   // spreads the library's private taxonomy across every example and rots the
@@ -261,8 +317,23 @@ private:
 
   // Chunks to Wire's buffer: the config blob is 186 bytes and five contacts are
   // 40, so a single requestFrom() would silently truncate.
-  bool readRegs(uint16_t reg, uint8_t *buf, uint16_t len, Error onFail);
-  bool writeReg(uint16_t reg, uint8_t value, Error onFail);
+  //
+  // [[nodiscard]] ON BOTH, and it is not decoration.  These helpers report
+  // failure ONLY through the return value -- they record the reason in _err and
+  // carry on -- so a call written as a bare STATEMENT compiles, notes a fault
+  // nobody will act on, and lets execution continue as though the transfer
+  // worked.  The status clear in read() is the specific trap: it is documented
+  // as mandatory, and an author writing "always do this" naturally writes
+  //
+  //     writeReg(REG_STATUS, 0, Error::StatusClear);       // WRONG, and silent
+  //
+  // rather than testing it, after which read() returns a contact count with a
+  // wedged part behind it.  The .cpp raises -Wunused-result to an ERROR for the
+  // whole file (this tree builds without -Werror), so that line does not
+  // compile.  Verified against arm-none-eabi-g++ 10: exit 1 with the pragma,
+  // exit 0 without it.
+  [[nodiscard]] bool readRegs(uint16_t reg, uint8_t *buf, uint16_t len, Error onFail);
+  [[nodiscard]] bool writeReg(uint16_t reg, uint8_t value, Error onFail);
 
   // The single place a transfer failure is recorded.  Always returns false, so
   // a caller reads `return fail(...)`.
@@ -276,6 +347,7 @@ private:
   uint8_t  _rst;
   uint8_t  _int;
   bool     _begun = false;   // begin() has been ATTEMPTED (not necessarily won)
+  bool     _fresh = false;   // the last read() saw a NEW coordinate buffer
   uint8_t  _addr = 0;
   uint8_t  _cfgPoints = 0;
   uint8_t  _i2cStatus = 0;

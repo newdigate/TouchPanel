@@ -26,9 +26,14 @@
  * returned false they are 0.
  *
  * Also implemented: read(), polled multi-touch with the mandatory status clear.
+ * It answers with a Poll state -- Idle / Contacts / Released / Failed -- rather
+ * than a bare count, because a count cannot express the difference between "the
+ * part has said nothing" and "the part says the finger is up", and every caller
+ * doing touch tracking needs that difference on every poll.
  *
  * NOT IMPLEMENTED, and not planned: interrupt-driven acquisition.  read() is a
- * poll.  See HW-TO-CONFIRM item 2 before attaching an interrupt to the INT pin.
+ * poll, and is NOT reentrant -- see its comment.  See HW-TO-CONFIRM item 2
+ * before attaching an interrupt to the INT pin.
  *
  * ---------------------------------------------------------------------------
  * FOUR THINGS THAT WILL BITE A CALLER WHO SKIMS THIS
@@ -180,57 +185,70 @@ public:
   // a failed begin() never leaves the last part's resolution standing.
   bool begin();
 
-  // Poll for contacts.  Returns how many were written into `points`, never
-  // more than `maxPoints`.  Points come back sorted by track id, so a caller
-  // comparing successive polls sees a stable order -- the part does not promise
-  // one, and unsorted contacts make a two-finger gesture look like the fingers
-  // swapped places between polls.
+  // What one poll of the part found.  THIS IS THE ANSWER read() GIVES; the
+  // contact count is an ingredient of it, which is why the count is an
+  // out-parameter and this is the return value rather than the other way round.
+  //
+  // The shape is not a style choice.  An earlier version returned the count and
+  // exposed freshness through a separate accessor, and every one of the three
+  // bugs that shipped in it was a caller -- including this library's own gate --
+  // reconstructing "was this a release" out of the ingredients and getting it
+  // wrong.  With the states named, the wrong answers are not expressible.
+  enum class Poll : uint8_t {
+    Idle,      // nothing published since we last acknowledged the part
+    Contacts,  // a fresh buffer, at least one contact on it
+    Released,  // a fresh buffer carrying ZERO contacts -- touch-up
+    Failed,    // a transfer failed, or begin() never succeeded
+  };
+
+  // Poll for contacts.  The RESULT says what happened, and it is the only thing
+  // a caller should branch on:
+  //
+  //   Idle      the part has published nothing since we last acknowledged it.
+  //   Contacts  a fresh buffer with at least one contact.  *count is how many
+  //             were written into `points` -- which is 0 if you passed no
+  //             capacity, so this means "a finger is down", NOT "you got data".
+  //   Released  a fresh buffer carrying zero contacts.  This is touch-up, and
+  //             it is a genuine event the part published, not an absence.
+  //   Failed    lastError() names what broke.  Also what you get when begin()
+  //             never succeeded -- see below.
+  //
+  // `points` IS WRITTEN ONLY WHEN THE RESULT IS Contacts, and *count is 0 on
+  // every other result.  Decoding happens after the part has been acknowledged,
+  // so a poll that fails partway leaves the caller's array untouched rather
+  // than half-updated behind a result that says nothing arrived.
+  //
+  // Points come back sorted by track id, so a caller comparing successive polls
+  // sees a stable order -- the part does not promise one, and unsorted contacts
+  // make a two-finger gesture look like the fingers swapped places.
+  //
+  // DO NOT RECONSTRUCT "RELEASE" FROM THE COUNT.  A zero count is what an idle
+  // poll, a release, and a poll you gave no capacity to all produce.  Released
+  // is the only thing that means touch-up, and it is classified from the count
+  // the PART reported, not from how many contacts were delivered to you.
   //
   // ALWAYS clears the status register when it saw a fresh buffer -- that write
   // is mandatory on this part, and skipping it makes the same contact appear
   // for ever.  It happens even when the contact read that preceded it FAILED:
   // leaving the part wedged on one buffer is worse than the fault already in
-  // hand.
+  // hand.  (The poll still reports Failed; the clear is for the part's sake.)
   //
-  // DOES NOTHING, and touches no bus at all, unless begin() SUCCEEDED.  See
-  // address(): before a successful begin() the driver has no address, and a
-  // transfer to address 0 is an I2C general call -- broadcast traffic on a bus
-  // this driver shares with the WM8962 codec.  That path returns 0 and leaves
-  // lastError() exactly as begin() left it, because "the bring-up failed with
-  // CFGSUM" is a far more useful thing to read than anything read() could say
-  // about having declined to run.
+  // DOES NOTHING, and touches no bus at all, unless begin() SUCCEEDED.  Before
+  // that the driver has no address, and a transfer to address 0 is an I2C
+  // general call -- broadcast traffic on a bus this driver shares with the
+  // WM8962 codec.  That path returns Failed and leaves lastError() exactly as
+  // begin() left it, because "the bring-up failed with CFGSUM" is far more
+  // useful than anything read() could say about having declined to run.  So
+  // Failed with lastError() == None means begin() was never called at all.
   //
-  // Returns 0 for TWO different situations, which lastPollFresh() tells apart.
-  // Do not treat a 0 return alone as a release.
-  uint8_t read(TouchPoint *points, uint8_t maxPoints);
-
-  // Did the poll that read() last performed find a published coordinate buffer
-  // waiting?
+  // NOT REENTRANT, and this is about to matter: it is a multi-step I2C
+  // transaction over shared Wire state, so calling it from an ISR while a
+  // foreground poll is in flight corrupts both.  If you attach an interrupt to
+  // the INT pin, have the ISR set a flag and poll from the foreground.
   //
-  // This is the difference between "the part has published nothing since we
-  // last acknowledged it" (false) and "it published, and nobody is touching"
-  // (true, with read() returning 0) -- which is to say, between silence and a
-  // RELEASE.  A caller detecting touch-up must test this, not the count: the
-  // instant after a tap is a genuine buffer carrying zero contacts, and a
-  // caller watching only the count cannot see it arrive.
-  //
-  // False after a read() that did no bus traffic at all (no successful
-  // begin()), and after one whose status read failed -- in both cases nothing
-  // was learned, which is not the same as "nothing new".
-  //
-  // READ THE PRECISE WORDING: "a buffer waiting", not "a buffer that is NEW".
-  // The two coincide only because read() acknowledges every buffer it sees, so
-  // in normal operation a waiting buffer is necessarily one published since the
-  // last poll.  They come apart exactly when the acknowledgement did not happen
-  // -- if the status clear FAILED (lastError() == StatusClear), the next poll
-  // finds the same buffer still waiting and reports fresh again.
-  //
-  // The practical consequence, learned from a gate assertion that was vacuous
-  // until a negative test caught it: OBSERVING THIS TRUE TWICE PROVES NOTHING
-  // ABOUT PROGRESS.  A part nobody is acknowledging reports it true on every
-  // poll for ever.  To show the part actually moved on, compare the CONTENT of
-  // successive fresh polls -- a differing contact count or coordinate.
-  bool lastPollFresh() const { return _fresh; }
+  // Uses ~80 bytes of stack for the contact scratch buffer.
+  [[nodiscard]] Poll read(TouchPoint *points, uint8_t maxPoints,
+                          uint8_t *count = nullptr);
 
   // The part's own numbers, from the configuration blob, after a begin() that
   // returned true; 0 after one that did not.  On the success path all three are
@@ -259,8 +277,13 @@ public:
   //
   // AS CURRENT AS lastError() IS, and no more -- see bite 4.  A poll that fails
   // makes this false; the next poll that succeeds makes it true again.  That is
-  // the intended behaviour for a method called in a loop, and it means this is
-  // a live reading of the bus, not a verdict on the session.
+  // the intended behaviour for a method called in a loop.
+  //
+  // It is a reading of the last thing that WAS ATTEMPTED, not of the bus as
+  // such, and the two differ on exactly one path: a read() that returned Failed
+  // because begin() never succeeded put no traffic on the bus at all, so this
+  // still reflects whatever begin() last found.  Nothing here ever polls the
+  // bus on its own to answer the question.
   //
   // Callers must NOT re-derive this by testing lastError() themselves -- that
   // spreads the library's private taxonomy across every example and rots the
@@ -269,6 +292,7 @@ public:
 
   Error    lastError() const { return _err; }
   uint32_t lastDeviceId() const { return _devId; }  // the raw 4 bytes at 0x8140
+  static const char *pollName(Poll p);
 
   // The last Wire status: an endTransmission() code, or a synthesised 2 (NACK)
   // when a chunked read came up short -- with a repeated START,
@@ -347,7 +371,6 @@ private:
   uint8_t  _rst;
   uint8_t  _int;
   bool     _begun = false;   // begin() has been ATTEMPTED (not necessarily won)
-  bool     _fresh = false;   // the last read() saw a NEW coordinate buffer
   uint8_t  _addr = 0;
   uint8_t  _cfgPoints = 0;
   uint8_t  _i2cStatus = 0;

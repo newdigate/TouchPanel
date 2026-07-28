@@ -238,6 +238,65 @@ bool GT911::begin() {
   // simply wrong.  See "THE IDIOM" in the header before copying this.
   if (_devId != DEVICE_ID) { _err = Error::BadId; _addr = 0; return false; }
 
+  // --- The configuration blob: read, verify, adapt.  NEVER written. --------
+  // NXP's driver rewrites all 186 bytes when the stored contact count or
+  // interrupt trigger mode differ from what the caller asked for, and its own
+  // comment warns a wrong write breaks the part.  We do not: the stored count
+  // only CAPS how many contacts the part reports, so adapting costs nothing,
+  // while a bad write on a panel we cannot replace costs everything.
+  //
+  // This is also the first read in the driver longer than one chunk -- 186
+  // bytes is five full 32-byte chunks plus 26 -- and the checksum below is what
+  // proves the chunking landed every byte where it belongs.
+  uint8_t cfg[CONFIG_SIZE];
+  if (!readRegs(REG_CONFIG, cfg, CONFIG_SIZE, Error::ConfigRead)) {
+    _addr = 0;
+    return false;
+  }
+
+  // Checksum = two's complement of the sum of the first 184 bytes, stored at
+  // byte 184.  Byte 185 is the "fresh" flag, and byte 0 is the config version,
+  // which is zero on a blob that was never programmed.
+  //
+  // _err assigned DIRECTLY, and for the same reason BadId is: no transfer
+  // failed here.  The 186 bytes arrived intact as far as the bus is concerned,
+  // so there is nothing for fail() to name -- and routing this through fail()
+  // would additionally be wrong, because fail() falls back to the transport's
+  // verdict and lastI2cStatus() is 0 on this path.  See "THE IDIOM" in the
+  // header: fail() is for transfers, direct assignment is for answers that came
+  // back wrong.
+  uint8_t sum = 0;
+  for (uint16_t i = 0; i < CONFIG_SIZE - 2; i++) sum = (uint8_t)(sum + cfg[i]);
+  if (cfg[0] == 0 || (uint8_t)(~sum + 1u) != cfg[CONFIG_SIZE - 2]) {
+    _err = Error::ConfigChecksum;
+    _addr = 0;
+    return false;
+  }
+
+  // Into locals first, and only committed to the members once every one of them
+  // is known good.  A begin() that fails here must leave resolutionX()/
+  // resolutionY()/configuredPoints() at the zero the top of this function set
+  // them to -- assigning as we go would leave a half-adopted resolution behind
+  // a false return, which is the exact "previous part's numbers survive a
+  // failed re-begin()" bug the clearing block above exists to prevent.
+  const uint16_t resX = (uint16_t)cfg[CFG_OFF_XL] | ((uint16_t)cfg[CFG_OFF_XH] << 8);
+  const uint16_t resY = (uint16_t)cfg[CFG_OFF_YL] | ((uint16_t)cfg[CFG_OFF_YH] << 8);
+
+  // A zero resolution would make every scaled coordinate a divide-by-zero.
+  // Treat it as a corrupt blob rather than defending against it at every call
+  // site.  ConfigChecksum rather than a new enumerator: the claim being made is
+  // "these 186 bytes are not a usable configuration", which is what that error
+  // already means, and busOk() already classifies it correctly.
+  if (resX == 0 || resY == 0) {
+    _err = Error::ConfigChecksum;
+    _addr = 0;
+    return false;
+  }
+
+  _resX = resX;
+  _resY = resY;
+  _cfgPoints = (uint8_t)(cfg[CFG_OFF_NPTS] & 0x0F);
+
   return true;
 }
 

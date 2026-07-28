@@ -16,15 +16,17 @@
  * WHAT IS IMPLEMENTED HERE, AND WHAT IS NOT YET
  * ---------------------------------------------------------------------------
  *
- * Implemented: the reset pulse, the INT-level address latch, and the product-ID
- * check -- everything begin() needs to establish that a GT911 is on the bus.
+ * Implemented: the reset pulse, the INT-level address latch, the product-ID
+ * check, and the read and verification of the 186-byte configuration blob --
+ * everything begin() needs to establish that a GT911 is on the bus and to learn
+ * the resolution and contact count it was programmed with.  After a begin()
+ * that returned true, resolutionX(), resolutionY() and configuredPoints() are
+ * the part's own numbers and both resolutions are guaranteed non-zero, so they
+ * are safe to divide by.  After a begin() that returned false they are 0.
  *
- * NOT YET IMPLEMENTED.  The configuration blob is not read, so resolutionX(),
- * resolutionY() and configuredPoints() ALL RETURN 0 -- do not scale by them and
- * do not divide by them at this commit.  read() is a stub returning 0.  The
- * Error enumerators for those paths (ConfigRead, ConfigChecksum, StatusRead,
- * PointRead, StatusClear) are declared so the taxonomy is stable, but nothing
- * produces them yet.
+ * NOT YET IMPLEMENTED.  read() is a stub returning 0.  The Error enumerators
+ * for that path (StatusRead, PointRead, StatusClear) are declared so the
+ * taxonomy is stable, but nothing produces them yet.
  *
  * ---------------------------------------------------------------------------
  * THREE THINGS THAT WILL BITE A CALLER WHO SKIMS THIS
@@ -39,14 +41,15 @@
  * 2. THE CONFIGURATION SPACE IS NEVER WRITTEN.  NXP's driver rewrites all 186
  *    bytes whenever the stored contact count or interrupt trigger mode differ
  *    from what the caller asked for, and its own comment warns that a wrong
- *    write breaks the part.  This driver will read and verify that blob and
- *    adapt to what it finds, rather than rewriting the controller -- and it
+ *    write breaks the part.  This driver reads and verifies that blob and
+ *    adapts to what it finds, rather than rewriting the controller -- and it
  *    never writes it, today or later.
  *
  * 3. THE RESOLUTION IS WHATEVER THE PART SAYS IT IS.  It is not guaranteed to
- *    equal the panel's 720x1280.  Once the config read lands, scale by
- *    resolutionX()/resolutionY(); never assert them.  Until then they are 0,
- *    per "NOT YET IMPLEMENTED" above.
+ *    equal the panel's 720x1280.  Scale by resolutionX()/resolutionY(); never
+ *    assert them.  Likewise configuredPoints() CAPS how many contacts the part
+ *    will ever report -- adapt to it, do not demand a particular value, and do
+ *    not rewrite the blob to change it (see 2).
  *
  * ---------------------------------------------------------------------------
  * QEMU vs HW -- what a green touch gate does and does NOT prove
@@ -77,6 +80,11 @@
  *     milliseconds.  Firmware that POLLS the pin will catch it far more
  *     reliably in QEMU than it ever would on silicon.
  *   - THE PART'S IDENTITY.  The model returns a constant at 0x8140.
+ *   - THE CONFIGURATION'S CONTENT.  The model synthesises a blob with a valid
+ *     checksum, 720x1280 and five contacts.  A green gate therefore proves the
+ *     chunked 186-byte read and the checksum rule -- a mis-chunked read fails
+ *     the sum -- but the RESOLUTION AND CONTACT COUNT IT PRINTS ARE THE MODEL'S
+ *     OWN INVENTION.  Only silicon says what this panel was programmed with.
  *
  * HW-TO-CONFIRM, ranked:
  *   1. the address latch on real glass -- that CTP_INT is genuinely low at the
@@ -117,8 +125,9 @@ public:
     BusError,        // the transfer failed some other way (Wire status 3/4/5)
     // --- protocol failures.  The bus worked; the answer was wrong.
     BadId,           // it ACKed, but 0x8140 did not read "911\0"
-    ConfigRead,      // the 186-byte config read did not complete    (Task 4)
-    ConfigChecksum,  // it completed, but the blob's checksum is wrong (Task 4)
+    ConfigRead,      // the 186-byte config read did not complete
+    ConfigChecksum,  // it completed, but the blob is not a usable config:
+                     // bad version byte, bad checksum, or a zero resolution
     StatusRead,      // a poll of 0x814E failed                      (Task 5)
     PointRead,       // the contact array read failed                (Task 5)
     StatusClear,     // the MANDATORY write of 0 to 0x814E failed    (Task 5)
@@ -130,10 +139,14 @@ public:
   GT911(TwoWire &wire, uint8_t rstPin, uint8_t intPin)
       : _wire(wire), _rst(rstPin), _int(intPin) {}
 
-  // Reset the part, latch address mode 0 (0x5D), and verify the product ID.
-  // False on any failure, with lastError() set.  Takes ~80 ms: the reset
-  // timings are the part's, not ours.  Reading and verifying the configuration
-  // blob is NOT part of begin() yet -- see "NOT YET IMPLEMENTED".
+  // Reset the part, latch address mode 0 (0x5D), verify the product ID, then
+  // read and verify the 186-byte configuration blob.  False on any failure,
+  // with lastError() set.  Takes ~80 ms: the reset timings are the part's, not
+  // ours.  Uses ~186 bytes of the caller's stack for the blob.
+  //
+  // Safe to re-run: every value derived from a previous part is cleared up
+  // front and nothing is committed to a member until it has been validated, so
+  // a failed begin() never leaves the last part's resolution standing.
   bool begin();
 
   // Poll for contacts.  Returns how many were written into `points` (0 if
@@ -147,7 +160,10 @@ public:
   // STUB at this commit: always returns 0.  See "NOT YET IMPLEMENTED".
   uint8_t read(TouchPoint *points, uint8_t maxPoints);
 
-  // All three are 0 until the config read lands -- see "NOT YET IMPLEMENTED".
+  // The part's own numbers, from the configuration blob, after a begin() that
+  // returned true; 0 after one that did not.  The resolutions are guaranteed
+  // non-zero on the success path -- a zero there is rejected as a corrupt blob
+  // -- so a caller that checked begin() may divide by them without a guard.
   uint16_t resolutionX() const { return _resX; }
   uint16_t resolutionY() const { return _resY; }
   uint8_t  configuredPoints() const { return _cfgPoints; }
@@ -204,7 +220,11 @@ private:
   // code, so the transport detail is never lost.
   //
   // Assigning _err directly is correct only for a NON-transfer failure, where
-  // there is no transfer to name: begin()'s BadId check is the one example.
+  // there is no transfer to name: begin()'s BadId check and its ConfigChecksum
+  // check are the two examples.  Both are answers that arrived intact and were
+  // wrong, and on both paths lastI2cStatus() is 0 -- routing them through
+  // fail() would make it fall back to the transport's verdict and print a
+  // transport error beside a healthy bus.
   // -------------------------------------------------------------------------
 
   // Chunks to Wire's buffer: the config blob is 186 bytes and five contacts are
